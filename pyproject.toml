@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "iran-mock-gateways"
+version = "0.1.0"
+description = "Mock server for Iranian payment gateways (Zarinpal, Zibal) and SMS (Kavenegar) for automated tests"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = ["fastapi>=0.100", "uvicorn>=0.23"]
+
+[project.optional-dependencies]
+test = ["pytest", "httpx"]
+
+[project.scripts]
+iran-mock = "iran_mock.__main__:main"
+
+[tool.setuptools]
+packages = ["iran_mock"]
