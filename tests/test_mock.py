@@ -122,3 +122,115 @@ def test_reset_clears_state():
     c.post("/v1/KEY/sms/send.json", data={"receptor": "0912", "message": "x"})
     c.post("/__mock/reset")
     assert c.get("/__mock/payments").json() == [] and c.get("/__mock/sms").json() == []
+
+
+FARAZ_KEY = {"Api-Key": "test-faraz-key", "Accept": "application/json", "Content-Type": "application/json"}
+FARAZ_LINE = "90008361"
+
+
+def faraz_simple(text="کد ورود شما: ۴۸۲۹۱۷", recipients=None, **extra):
+    body = {"text": text, "recipients": recipients or ["09121234567"], "line_number": FARAZ_LINE, "number_format": "english"}
+    body.update(extra)
+    return c.post("/ws/v1/sms/simple", json=body, headers=FARAZ_KEY)
+
+
+def faraz_pattern(code="login", attributes=None, recipient="09120000000", **extra):
+    body = {"code": code, "attributes": attributes if attributes is not None else {"var1": "5555"},
+            "recipient": recipient, "line_number": FARAZ_LINE, "number_format": "english"}
+    body.update(extra)
+    return c.post("/ws/v1/sms/pattern", json=body, headers=FARAZ_KEY)
+
+
+def test_farazsms_simple_send_and_otp_helper():
+    r = faraz_simple()
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "success" and body["message"] == ""
+    assert body["data"]["type"] == "simple" and body["data"]["status"] == "in-queue"
+    assert body["data"]["metadata"] == {} and body["data"]["schedule"] is None
+    assert isinstance(body["data"]["id"], int)
+    last = c.get("/__mock/sms/last", params={"receptor": "09121234567"}).json()
+    assert last["code"] == "482917" and last["kind"] == "farazsms-simple" and last["sender"] == FARAZ_LINE
+
+
+def test_farazsms_simple_multiple_recipients():
+    r = faraz_simple(text="hello", recipients=["09120000000", "09120000002"])
+    assert r.status_code == 200 and r.json()["data"]["type"] == "simple"
+    stored = c.get("/__mock/sms").json()
+    assert [m["receptor"] for m in stored] == ["09120000000", "09120000002"]
+    assert all(m["message"] == "hello" for m in stored)
+
+
+def test_farazsms_pattern_otp_helper():
+    r = faraz_pattern(attributes={"var1": "482917"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "success" and body["data"]["type"] == "pattern"
+    assert body["data"]["status"] == "in-queue"
+    last = c.get("/__mock/sms/last", params={"receptor": "09120000000"}).json()
+    assert last["code"] == "482917" and last["kind"] == "farazsms-pattern"
+    assert last["pattern"] == "login" and last["attributes"] == {"var1": "482917"}
+
+
+def test_farazsms_balance_and_debit():
+    before = c.get("/ws/v1/account/balance", headers=FARAZ_KEY)
+    assert before.status_code == 200
+    data = before.json()
+    assert data["status"] == "success" and data["message"] is None
+    assert data["data"]["balanceAmount"] == 100000
+    assert data["data"]["balanceCount"] == 500
+    assert data["data"]["details"] == [{"count": 500, "rate": 200, "amount": 100000}]
+    faraz_simple(text="x", recipients=["09120000000", "09121111111"])
+    after = c.get("/ws/v1/account/balance", headers=FARAZ_KEY).json()["data"]
+    assert after["balanceAmount"] == 99600 and after["balanceCount"] == 498
+
+
+def test_farazsms_requires_api_key():
+    missing = c.post("/ws/v1/sms/simple", json={"text": "x", "recipients": ["09120000000"],
+                                                "line_number": FARAZ_LINE, "number_format": "english"})
+    assert missing.status_code == 401
+    assert missing.json() == {"status": "error", "data": None, "message": "Unauthorized"}
+    empty = c.get("/ws/v1/account/balance", headers={"Api-Key": "  "})
+    assert empty.status_code == 401 and empty.json()["message"] == "Unauthorized"
+    pattern = c.post("/ws/v1/sms/pattern", json={"code": "login", "recipient": "09120000000",
+                                                 "line_number": FARAZ_LINE, "number_format": "english"})
+    assert pattern.status_code == 401
+
+
+def test_farazsms_validation_errors():
+    bad_simple = faraz_simple(text="", recipients=["0912"])
+    assert bad_simple.status_code == 422 and bad_simple.json()["status"] == "error"
+    assert "text" in bad_simple.json()["data"] and "recipients" in bad_simple.json()["data"]
+    bad_fmt = faraz_simple(number_format="latin")
+    assert bad_fmt.status_code == 422 and "number_format" in bad_fmt.json()["data"]
+    bad_pattern = faraz_pattern(code="", recipient="123")
+    assert bad_pattern.status_code == 422
+    assert "code" in bad_pattern.json()["data"] and "recipient" in bad_pattern.json()["data"]
+    assert c.get("/__mock/sms").json() == []
+
+
+def test_farazsms_idempotency_replays_same_send():
+    headers = {**FARAZ_KEY, "Idempotency-Key": "send-once-1"}
+    body = {"text": "once", "recipients": ["09120000000"], "line_number": FARAZ_LINE, "number_format": "english"}
+    first = c.post("/ws/v1/sms/simple", json=body, headers=headers)
+    second = c.post("/ws/v1/sms/simple", json=body, headers=headers)
+    assert first.status_code == 200 and second.json() == first.json()
+    assert len(c.get("/__mock/sms").json()) == 1
+    bal = c.get("/ws/v1/account/balance", headers=FARAZ_KEY).json()["data"]["balanceAmount"]
+    assert bal == 99800
+
+
+def test_farazsms_fault_injection_and_reset():
+    c.post("/__mock/faults", json={"service": "farazsms", "action": "http500", "times": 1})
+    assert faraz_simple(text="x").status_code == 500
+    assert faraz_simple(text="x").status_code == 200
+    c.post("/__mock/faults", json={"service": "kavenegar", "action": "http500"})
+    assert c.get("/ws/v1/account/balance", headers=FARAZ_KEY).status_code == 200
+    c.delete("/__mock/faults")
+    c.post("/__mock/faults", json={"service": "farazsms", "action": "http500"})
+    assert c.get("/ws/v1/account/balance", headers=FARAZ_KEY).status_code == 500
+    c.delete("/__mock/faults")
+    c.post("/__mock/reset")
+    assert c.get("/__mock/sms").json() == []
+    restored = c.get("/ws/v1/account/balance", headers=FARAZ_KEY).json()["data"]
+    assert restored["balanceAmount"] == 100000
