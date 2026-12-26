@@ -7,6 +7,7 @@
 | زرین‌پال v4 | `POST /pg/v4/payment/request.json`، `POST /pg/v4/payment/verify.json`، `GET /pg/StartPay/{authority}` |
 | زیبال | `POST /v1/request`، `POST /v1/verify`، `GET /start/{trackId}` |
 | کاوه‌نگار | `POST /v1/{key}/sms/send.json`، `POST /v1/{key}/verify/lookup.json` |
+| فراز اس‌ام‌اس | `POST /ws/v1/sms/simple`، `POST /ws/v1/sms/pattern`، `GET /ws/v1/account/balance` |
 
 چرا؟ تست پرداخت و ورود با کد پیامکی معمولاً دستی است، چون درگاه واقعی پول و حساب می‌خواهد و پیامک واقعی کند و هزینه‌دار است. با این سرور:
 - صفحه‌ی بانک ساختگی دارید که «پرداخت موفق / انصراف / ناموفق» دارد (یا خودکار تصمیم می‌گیرد).
@@ -48,6 +49,23 @@ requests.get(f"{M}/__mock/sms/last", params={"receptor": "09121234567"}).json()[
 ```
 `code` اولین دنباله‌ی ۴ تا ۸ رقمی متن است (ارقام فارسی هم تبدیل می‌شود)؛ برای `verify/lookup` مقدار `token` است. فهرست همه‌ی پیامک‌ها: `GET /__mock/sms`.
 
+## فراز اس‌ام‌اس
+
+آدرس واقعی API: `https://api.farazsms.com` — مستندات: `https://docs.farazsms.com` — سایت: `https://farazsms.com`. در تست، همان مسیرها را روی این سرور صدا بزنید و هدر `Api-Key` را بفرستید (`Content-Type` و `Accept`: `application/json`). هر کلید غیرخالی پذیرفته می‌شود.
+
+```python
+H = {"Api-Key": "test-key", "Accept": "application/json"}
+requests.post(f"{M}/ws/v1/sms/simple", headers=H, json={
+    "text": "کد ورود شما: ۴۸۲۹۱۷", "recipients": ["09121234567"],
+    "line_number": "90008361", "number_format": "english"})
+requests.post(f"{M}/ws/v1/sms/pattern", headers=H, json={
+    "code": "login", "attributes": {"var1": "482917"}, "recipient": "09121234567",
+    "line_number": "90008361", "number_format": "english"})
+requests.get(f"{M}/ws/v1/account/balance", headers=H).json()["data"]["balanceAmount"]
+```
+
+پاسخ موفق ارسال: `{"status": "success", "message": "", "data": {"id": ..., "type": "simple"|"pattern", "status": "in-queue", ...}}`. بدون `Api-Key` پاسخ `401` با `message: Unauthorized` است. ورودی ناقص `422` برمی‌گردد. موجودی اولیه ۱۰۰٬۰۰۰ تومان است و هر گیرنده ۲۰۰ تومان کم می‌کند. پیامک‌ها مثل کاوه‌نگار در `GET /__mock/sms` و `GET /__mock/sms/last` دیده می‌شوند.
+
 ## خطا و کندی
 
 ```bash
@@ -55,6 +73,8 @@ curl -X POST :8025/__mock/faults -H 'content-type: application/json' \
   -d '{"service":"zarinpal","action":"http500","times":1}'      # یک بار خطای ۵۰۰
 curl -X POST :8025/__mock/faults -H 'content-type: application/json' \
   -d '{"service":"kavenegar","action":"delay","seconds":5}'     # هر درخواست ۵ ثانیه کند
+curl -X POST :8025/__mock/faults -H 'content-type: application/json' \
+  -d '{"service":"farazsms","action":"http500","times":1}'      # یک بار خطای ۵۰۰ برای فراز اس‌ام‌اس
 curl -X DELETE :8025/__mock/faults
 ```
 `POST /__mock/reset` همه‌ی پرداخت‌ها و پیامک‌ها را پاک می‌کند (بین تست‌ها صدا بزنید). مستندات همه‌ی endpointهای کنترلی: `/__mock/docs`.
@@ -67,10 +87,11 @@ curl -X DELETE :8025/__mock/faults
 
 ## چه چیزی تست شده، چه چیزی نه
 
-- ۱۱ تست خودکار (`tests/`) قبول است.
+- تست‌های خودکار (`tests/`) زرین‌پال، زیبال، کاوه‌نگار و فراز اس‌ام‌اس را پوشش می‌دهند.
 - کلاینت‌های زرین‌پال، زیبال و کاوه‌نگار از پکیج [iran-pay](https://github.com/arrantmarrow/iran-pay) (PHP) روی یک سرور واقعی با این مدل اجرا شدند و ۸ بررسی قبول شد.
-- **ولی:** هر دو را یک نفر از روی مستندات عمومی نوشته؛ توافق این دو، اثبات تطابق با درگاه واقعی نیست. با زرین‌پال، زیبال و کاوه‌نگار واقعی هیچ‌کدام امتحان نشده‌اند.
-- شکل پاسخ‌ها و کدها از مستندات عمومی است و ممکن است در جزئیات (وضعیت HTTP خطاها، فیلدهای اضافه) با سرویس واقعی فرق کند. در این مدل خطاهای کسب‌وکاری همیشه با HTTP 200 برمی‌گردند.
+- **ولی:** هر دو را یک نفر از روی مستندات عمومی نوشته؛ توافق این دو، اثبات تطابق با درگاه واقعی نیست. با زرین‌پال، زیبال، کاوه‌نگار و فراز اس‌ام‌اس واقعی هیچ‌کدام امتحان نشده‌اند.
+- شکل پاسخ‌ها و کدها از مستندات عمومی است و ممکن است در جزئیات (وضعیت HTTP خطاها، فیلدهای اضافه) با سرویس واقعی فرق کند. خطاهای کسب‌وکاری زرین‌پال، زیبال و کاوه‌نگار با HTTP 200 برمی‌گردند؛ فراز اس‌ام‌اس برای نبودن `Api-Key` مقدار `401` و برای ورودی نامعتبر `422` می‌دهد.
+- شکل پاسخ فراز اس‌ام‌اس از مستندات عمومی `https://docs.farazsms.com` است (`Api-Key`، ارسال ساده، ارسال پترن، موجودی).
 - هنوز نیست: استرداد وجه، پرداخت چندمرحله‌ای/تسهیم، `sms.ir`، سایر درگاه‌ها (آی‌دی‌پی، پی‌پینگ، ...). اگر ناهماهنگی با سرویس واقعی دیدید، issue با نمونه‌ی درخواست و پاسخ واقعی بزنید.
 
 ## مجوز

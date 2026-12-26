@@ -1,4 +1,4 @@
-"""Mock server for Iranian payment gateways (Zarinpal v4, Zibal) and SMS (Kavenegar).
+"""Mock server for Iranian payment gateways (Zarinpal v4, Zibal) and SMS (Kavenegar, Faraz SMS).
 
 One process, one port. Point the base URL of your gateway client at it.
 Everything is in memory; /__mock/reset clears it.
@@ -6,6 +6,7 @@ Everything is in memory; /__mock/reset clears it.
 import asyncio
 import html
 import itertools
+import json
 import os
 import re
 import secrets
@@ -33,6 +34,10 @@ class State:
         self._track = itertools.count(4000000001)
         self._msg = itertools.count(100000001)
         self._ref = itertools.count(90000001)
+        self._faraz_send = itertools.count(6976329)
+        self.faraz_balance_amount = 100000
+        self.faraz_sms_rate = 200
+        self.faraz_idempotency: Dict[str, Dict[str, Any]] = {}
 
 
 S = State()
@@ -46,13 +51,15 @@ def _service(path: str) -> Optional[str]:
         return "zibal"
     if len(parts) >= 3 and parts[0] == "v1":
         return "kavenegar"
+    if len(parts) >= 3 and parts[0] == "ws" and parts[1] == "v1":
+        return "farazsms"
     return None
 
 
 @app.middleware("http")
 async def inject_faults(request: Request, call_next):
     svc = _service(request.url.path)
-    if svc and request.method == "POST":
+    if svc and (request.method == "POST" or (svc == "farazsms" and request.method == "GET")):
         for f in list(S.faults):
             if f["service"] in (svc, "*"):
                 if f["times"] is not None:
@@ -272,6 +279,170 @@ async def kv_lookup(api_key: str, request: Request):
     return _kv(200, "تایید شد", [_entry(item)])
 
 
+# ------------------------------------------------------------------ Faraz SMS
+# Official REST API: https://api.farazsms.com  (docs: https://docs.farazsms.com)
+
+_FARAZ_PHONE = re.compile(r"^09\d{9}$")
+_FARAZ_LINE = re.compile(r"^[0-9]+$")
+_FARAZ_FORMATS = ("english", "persian")
+
+
+def _faraz_ok(data: Any, message: str = "") -> JSONResponse:
+    return JSONResponse({"status": "success", "message": message, "data": data}, status_code=200)
+
+
+def _faraz_err(message: str, status: int, data: Any = None) -> JSONResponse:
+    return JSONResponse({"status": "error", "message": message, "data": data}, status_code=status)
+
+
+def _faraz_unauthorized() -> JSONResponse:
+    return _faraz_err("Unauthorized", 401, None)
+
+
+def _faraz_validation(errors: Dict[str, List[str]]) -> JSONResponse:
+    first = next(iter(errors.values()))[0]
+    return _faraz_err(first, 422, errors)
+
+
+def _faraz_api_key(request: Request) -> Optional[str]:
+    key = request.headers.get("api-key")
+    return key.strip() if key and key.strip() else None
+
+
+def _faraz_idempotency_key(request: Request) -> Optional[str]:
+    key = request.headers.get("idempotency-key")
+    return key.strip() if key and key.strip() else None
+
+
+def _faraz_replay(request: Request) -> Optional[JSONResponse]:
+    key = _faraz_idempotency_key(request)
+    cached = S.faraz_idempotency.get(key) if key else None
+    if not cached:
+        return None
+    return JSONResponse(cached["body"], status_code=cached["status"])
+
+
+def _faraz_remember(request: Request, response: JSONResponse) -> JSONResponse:
+    key = _faraz_idempotency_key(request)
+    if key and key not in S.faraz_idempotency:
+        S.faraz_idempotency[key] = {"status": response.status_code, "body": json.loads(response.body)}
+    return response
+
+
+def _faraz_attrs(raw: Any) -> Dict[str, str]:
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items()}
+    if isinstance(raw, list):
+        out: Dict[str, str] = {}
+        for item in raw:
+            if isinstance(item, dict):
+                out.update({str(k): str(v) for k, v in item.items()})
+        return out
+    return {}
+
+
+def _faraz_debit(count: int) -> None:
+    cost = S.faraz_sms_rate * count
+    S.faraz_balance_amount = max(0, S.faraz_balance_amount - cost)
+
+
+def _faraz_send_result(kind: str, schedule: Any = None) -> Dict[str, Any]:
+    return {"id": next(S._faraz_send), "type": kind, "status": "in-queue", "metadata": {}, "schedule": schedule}
+
+
+@app.post("/ws/v1/sms/simple")
+async def faraz_simple(request: Request):
+    if not _faraz_api_key(request):
+        return _faraz_unauthorized()
+    replay = _faraz_replay(request)
+    if replay:
+        return replay
+    b = await _body(request)
+    errors: Dict[str, List[str]] = {}
+    text = str(b.get("text", "")).strip()
+    line = str(b.get("line_number", "")).strip()
+    fmt = str(b.get("number_format", "")).strip()
+    recipients = b.get("recipients")
+    if not text:
+        errors["text"] = ["The text field is required."]
+    if not line:
+        errors["line_number"] = ["The line_number field is required."]
+    elif not _FARAZ_LINE.match(line):
+        errors["line_number"] = ["The line_number format is invalid."]
+    if fmt not in _FARAZ_FORMATS:
+        errors["number_format"] = ["The number_format field must be english or persian."]
+    if not isinstance(recipients, list) or not recipients:
+        errors["recipients"] = ["The recipients field is required."]
+        cleaned: List[str] = []
+    else:
+        cleaned = [str(r).strip() for r in recipients]
+        if any(not _FARAZ_PHONE.match(r) for r in cleaned):
+            errors["recipients"] = ["Each recipient must be a mobile number like 09120000000."]
+    if errors:
+        return _faraz_remember(request, _faraz_validation(errors))
+    schedule = b.get("schedule")
+    result = _faraz_send_result("simple", schedule if schedule else None)
+    for receptor in cleaned:
+        _store_sms("farazsms-simple", receptor, text, line, dict(provider="farazsms", send_id=result["id"]))
+    _faraz_debit(len(cleaned))
+    return _faraz_remember(request, _faraz_ok(result))
+
+
+@app.post("/ws/v1/sms/pattern")
+async def faraz_pattern(request: Request):
+    if not _faraz_api_key(request):
+        return _faraz_unauthorized()
+    replay = _faraz_replay(request)
+    if replay:
+        return replay
+    b = await _body(request)
+    errors: Dict[str, List[str]] = {}
+    code = str(b.get("code", "")).strip()
+    recipient = str(b.get("recipient", "")).strip()
+    line = str(b.get("line_number", "")).strip()
+    fmt = str(b.get("number_format", "")).strip()
+    attrs = _faraz_attrs(b.get("attributes"))
+    if not code:
+        errors["code"] = ["The code field is required."]
+    if not recipient:
+        errors["recipient"] = ["The recipient field is required."]
+    elif not _FARAZ_PHONE.match(recipient):
+        errors["recipient"] = ["The recipient must be a mobile number like 09120000000."]
+    if not line:
+        errors["line_number"] = ["The line_number field is required."]
+    elif not _FARAZ_LINE.match(line):
+        errors["line_number"] = ["The line_number format is invalid."]
+    if fmt not in _FARAZ_FORMATS:
+        errors["number_format"] = ["The number_format field must be english or persian."]
+    if errors:
+        return _faraz_remember(request, _faraz_validation(errors))
+    text = f"[{code}] " + " ".join(attrs.values()) if attrs else f"[{code}]"
+    result = _faraz_send_result("pattern")
+    item = _store_sms("farazsms-pattern", recipient, text, line,
+                      dict(provider="farazsms", send_id=result["id"], pattern=code, attributes=attrs))
+    for value in attrs.values():
+        extracted = _extract_code(value)
+        if extracted:
+            item["code"] = extracted
+            break
+    _faraz_debit(1)
+    return _faraz_remember(request, _faraz_ok(result))
+
+
+@app.get("/ws/v1/account/balance")
+async def faraz_balance(request: Request):
+    if not _faraz_api_key(request):
+        return _faraz_unauthorized()
+    amount = S.faraz_balance_amount
+    rate = S.faraz_sms_rate
+    count = amount // rate if rate else 0
+    return _faraz_ok({
+        "balanceAmount": amount,
+        "balanceCount": count,
+        "details": [{"count": count, "rate": rate, "amount": amount}],
+    }, message=None)
+
+
 # --------------------------------------------------------------- control API
 
 @app.get("/__mock/health")
@@ -329,7 +500,7 @@ async def sms_last(receptor: Optional[str] = None):
 
 @app.post("/__mock/faults")
 async def add_fault(request: Request):
-    """{"service": "zarinpal|zibal|kavenegar|*", "action": "http500|delay", "seconds": 5, "times": 1}"""
+    """{"service": "zarinpal|zibal|kavenegar|farazsms|*", "action": "http500|delay", "seconds": 5, "times": 1}"""
     b = await _body(request)
     f = dict(service=b.get("service", "*"), action=b.get("action", "http500"),
              seconds=float(b.get("seconds", 5)), times=int(b["times"]) if b.get("times") is not None else None)
